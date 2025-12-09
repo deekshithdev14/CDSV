@@ -159,9 +159,9 @@ def build_transforms(image_size: int = 64, grayscale: bool = True, enhanced_prep
     # --------------------------
     train_list.append(T.ToTensor())
     if grayscale:
-        train_list.append(T.Normalize([0.485], [0.229]))
+        train_list.append(T.Normalize([0.5], [0.5]))
     else:
-        train_list.append(T.Normalize([0.485,0.456,0.406],[0.229,0.224,0.225]))
+        train_list.append(T.Normalize([0.5,0.5,0.5],[0.5,0.5,0.5]))
 
     # Random erasing after tensor conversion
     train_list.append(T.RandomErasing(p=0.3, scale=(0.02,0.1), ratio=(0.3,3.3), value=0))
@@ -181,9 +181,9 @@ def build_transforms(image_size: int = 64, grayscale: bool = True, enhanced_prep
         T.ToTensor(),
     ])
     if grayscale:
-        val_list.append(T.Normalize([0.485], [0.229]))
+        val_list.append(T.Normalize([0.5], [0.5]))
     else:
-        val_list.append(T.Normalize([0.485,0.456,0.406],[0.229,0.224,0.225]))
+        val_list.append(T.Normalize([0.5,0.5,0.5],[0.5,0.5,0.5]))
     val_tfms = T.Compose(val_list)
 
     return train_tfms, val_tfms

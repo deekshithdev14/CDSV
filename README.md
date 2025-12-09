@@ -40,21 +40,29 @@ python -m src.cli.knn --train features/train.npz --val features/val.npz --k 5 --
 ```
 
 ### Quickstart
-1) Install
+1) Install dependencies
 ```
 pip install -r requirements.txt
 ```
-2) Train CNN and export embeddings
+2) Run the web app (uses `checkpoints/best.pt` if present)
+```
+python working_kannada_app.py
+```
+Then open http://localhost:5000 to use the drawing canvas / uploads UI.
+
+3) (Optional) Train the improved model from scratch
+```
+python train_improved.py --data_dir data --epochs 50 --batch_size 64 --use_improved_model
+```
+
+4) (Optional) Classic CLI pipeline (CNN + embeddings + KNN)
 ```
 python -m src.cli.train --data_dir data --out_dir checkpoints
 python -m src.cli.extract --data_dir data --checkpoint checkpoints/best.pt --out features/
-```
-3) Fit and evaluate KNN
-```
 python -m src.cli.knn --train features/train.npz --val features/val.npz --k 5
 ```
 
-#### Using Kaggle Kannada-MNIST CSVs
+5) (Optional) Kaggle Kannada-MNIST CSVs
 ```
 python -m src.cli.train --data_dir data --out_dir checkpoints --kaggle_csv
 python -m src.cli.extract --data_dir data --checkpoint checkpoints/best.pt --out features --kaggle_csv

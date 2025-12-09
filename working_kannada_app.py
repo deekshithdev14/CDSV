@@ -48,6 +48,10 @@ class_names = None
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 uploaded_files = {}  # Store uploaded files in memory
 
+# Canvas / preprocessing defaults
+DEFAULT_TARGET_SIZE = 64  # align with existing checkpoint (previous resolution)
+CANVAS_BG = 255
+
 # Import the improved model
 import sys
 sys.path.append('src')
@@ -165,6 +169,9 @@ def load_model():
         model.eval()
         
         class_names = checkpoint.get("classes", [f"Class_{i}" for i in range(num_classes)])
+        if len(class_names) != num_classes:
+            print(f"Warning: checkpoint num_classes ({num_classes}) != class_names length ({len(class_names)}). Using class_names length.")
+            num_classes = len(class_names)
         print(f"Model loaded with {len(class_names)} classes")
         
         return True
@@ -176,72 +183,84 @@ def load_model():
         class_names = [f"Class_{i}" for i in range(391)]
         return True
 
-def preprocess_image(image, enhanced=True):
+def _to_square_with_padding(img_array: np.ndarray, target_size: int = DEFAULT_TARGET_SIZE, margin: int = 6) -> np.ndarray:
+    """Crop to content bbox, pad, and resize to a square while preserving aspect."""
+    # Invert if background dark? assume white bg
+    # Find non-white pixels
+    coords = cv2.findNonZero(255 - img_array)
+    if coords is not None:
+        x, y, w, h = cv2.boundingRect(coords)
+        x0 = max(x - margin, 0)
+        y0 = max(y - margin, 0)
+        x1 = min(x + w + margin, img_array.shape[1])
+        y1 = min(y + h + margin, img_array.shape[0])
+        cropped = img_array[y0:y1, x0:x1]
+    else:
+        cropped = img_array
+
+    h, w = cropped.shape
+    # Preserve aspect: pad to square before resize
+    size = max(h, w)
+    padded = np.full((size, size), CANVAS_BG, dtype=np.uint8)
+    y_off = (size - h) // 2
+    x_off = (size - w) // 2
+    padded[y_off:y_off + h, x_off:x_off + w] = cropped
+
+    resized = cv2.resize(
+        padded,
+        (target_size, target_size),
+        interpolation=cv2.INTER_LANCZOS4
+    )
+    return resized
+
+
+def preprocess_image(image: Image.Image, enhanced: bool = True, target_size: int = DEFAULT_TARGET_SIZE):
     """
-    Enhanced preprocessing for prediction with fine detail preservation for ottaksharas.
-    Uses gentler processing to preserve virama marks and small glyphs.
+    Enhanced preprocessing for prediction with fine detail preservation for ottaksharas/words.
+    - Gentle denoising
+    - BBox crop with padding
+    - Aspect-ratio preserving pad -> square resize (higher res)
     """
     if image.mode != 'L':
         image = image.convert('L')
-    
-    # Enhanced preprocessing: gentle denoising that preserves fine details
+
+    img_array = np.array(image)
+
+    # Gentle denoising that preserves thin strokes
     if enhanced:
-        img_array = np.array(image)
-        # Use gentler bilateral filter to preserve virama and small marks
-        img_array = cv2.bilateralFilter(img_array, 3, 30, 30)  # Reduced parameters
-        image = Image.fromarray(img_array)
-    
-    # Resize to model input size with high-quality interpolation
-    # Use LANCZOS for better quality (preserves fine details better than BICUBIC)
-    image = image.resize((64, 64), Image.Resampling.LANCZOS)
-    
-    # Apply transforms
+        img_array = cv2.bilateralFilter(img_array, 3, 30, 30)
+
+    # Normalize background to white
+    img_array = np.clip(img_array, 0, 255).astype(np.uint8)
+
+    processed = _to_square_with_padding(img_array, target_size=target_size, margin=10)
+
     transform = T.Compose([
         T.ToTensor(),
-        T.Normalize(mean=[0.485], std=[0.229])  # Using ImageNet normalization
+        T.Normalize(mean=[0.485], std=[0.229])  # match original checkpoint normalization
     ])
-    
-    tensor = transform(image).unsqueeze(0)
+
+    tensor = transform(Image.fromarray(processed)).unsqueeze(0)
     return tensor.to(device)
 
 def predict_character(image_tensor):
-    """Predict a single character with confidence"""
+    """Predict a single character/word. Returns only final text."""
     if model is None:
-        return None, 0.0, []
+        return None
     
     try:
         with torch.no_grad():
-            # Handle different model architectures
             if hasattr(model, 'forward') and len(model.forward.__code__.co_varnames) > 2:
-                # New architecture that returns (features, logits)
-                features, outputs = model(image_tensor)
+                _, outputs = model(image_tensor)
             else:
-                # Old architecture that returns only logits
                 outputs = model(image_tensor)
             
-            probabilities = torch.softmax(outputs, dim=1)
-            
-            top5_probs, top5_indices = torch.topk(probabilities, 5, dim=1)
-            
-            top5 = []
-            for i in range(5):
-                idx = top5_indices[0][i].item()
-                prob = top5_probs[0][i].item()
-                if idx < len(class_names):
-                    top5.append({
-                        'character': class_names[idx],
-                        'confidence': prob
-                    })
-            
-            predicted_idx = top5_indices[0][0].item()
-            confidence = top5_probs[0][0].item()
+            predicted_idx = outputs.argmax(dim=1).item()
             predicted_character = class_names[predicted_idx] if predicted_idx < len(class_names) else "Unknown"
-            
-            return predicted_character, confidence, top5
-            
+            return predicted_character
     except Exception as e:
         print(f"Error in predict_character: {e}")
-        return "Error", 0.0, []
+        return "Error"
 
 def segment_characters(image):
     """Segment multiple characters from an image"""
@@ -259,7 +278,7 @@ def segment_characters(image):
         character_boxes = []
         for contour in contours:
             x, y, w, h = cv2.boundingRect(contour)
-            if w >= 20 and h >= 20:  # Minimum size filter
+            if w >= 18 and h >= 18:  # Minimum size filter
                 character_boxes.append((x, y, w, h))
         
         # Sort by x-coordinate (left to right)
@@ -270,7 +289,7 @@ def segment_characters(image):
         for x, y, w, h in character_boxes:
             char_img = img_array[y:y+h, x:x+w]
             # Add padding
-            char_img = cv2.copyMakeBorder(char_img, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=255)
+            char_img = cv2.copyMakeBorder(char_img, 12, 12, 12, 12, cv2.BORDER_CONSTANT, value=255)
             char_pil = Image.fromarray(char_img)
             characters.append(char_pil)
         
@@ -279,6 +298,33 @@ def segment_characters(image):
     except Exception as e:
         print(f"Error in segment_characters: {e}")
         return [], []
+
+
+def segment_with_spaces(image, space_ratio: float = 1.25):
+    """
+    Segment characters and infer spaces based on horizontal gaps.
+    Returns list of (char_image, is_space_flag).
+    """
+    chars, boxes = segment_characters(image)
+    if not chars or not boxes:
+        return []
+
+    # Sort by x
+    sorted_items = sorted(zip(chars, boxes), key=lambda x: x[1][0])
+    widths = [b[2] for _, b in sorted_items]
+    median_w = np.median(widths) if widths else 0
+    space_thresh = median_w * space_ratio if median_w > 0 else 25
+
+    with_spaces = []
+    prev_x2 = None
+    for (char_img, (x, y, w, h)) in sorted_items:
+        if prev_x2 is not None:
+            gap = x - prev_x2
+            if gap > space_thresh:
+                with_spaces.append((None, True))
+        with_spaces.append((char_img, False))
+        prev_x2 = x + w
+    return with_spaces
 
 def process_pdf(pdf_file):
     """Process PDF file and extract pages as images"""
@@ -476,11 +522,17 @@ def navigate():
 
 @app.route('/recognize', methods=['POST'])
 def recognize():
-    """Recognize text in current image"""
+    """
+    Recognize text in current image.
+    Returns only final predicted text (no confidence / top-5).
+    mode:
+        - 'word' / 'single': treat full image
+        - 'sequence' or 'sentence': segment into characters and infer spaces
+    """
     try:
         data = request.get_json()
         session_id = data.get('session_id')
-        mode = data.get('mode', 'single')  # 'single' or 'sequence'
+        mode = data.get('mode', 'word')  # default to word/full-image
         
         if session_id not in uploaded_files:
             return jsonify({'error': 'Session not found'}), 400
@@ -488,53 +540,60 @@ def recognize():
         session_data = uploaded_files[session_id]
         current_image = session_data['images'][session_data['current_index']]
         
-        if mode == 'sequence':
-            # Character sequence recognition
-            characters, boxes = segment_characters(current_image)
-            if not characters:
+        if mode in ['sequence', 'sentence']:
+            char_items = segment_with_spaces(current_image)
+            if not char_items:
                 return jsonify({'error': 'No characters detected'}), 400
             
             sequence = ""
-            total_confidence = 0.0
-            all_predictions = []
-            
-            for i, char_img in enumerate(characters):
-                char_tensor = preprocess_image(char_img, enhanced=True)
-                predicted_char, confidence, top5 = predict_character(char_tensor)
+            for char_img, is_space in char_items:
+                if is_space:
+                    sequence += " "
+                    continue
+                char_tensor = preprocess_image(char_img, enhanced=True, target_size=DEFAULT_TARGET_SIZE)
+                predicted_char = predict_character(char_tensor)
                 sequence += predicted_char
-                total_confidence += confidence
-                all_predictions.append({
-                    'position': i,
-                    'character': predicted_char,
-                    'confidence': confidence,
-                    'box': boxes[i] if i < len(boxes) else None,
-                    'alternatives': top5
-                })
-            
-            avg_confidence = total_confidence / len(characters)
             
             return jsonify({
                 'success': True,
-                'mode': 'sequence',
-                'sequence': sequence,
-                'confidence': avg_confidence,
-                'predictions': all_predictions
+                'mode': mode,
+                'predicted_text': sequence.strip()
             })
         else:
-            # Single character recognition
-            char_tensor = preprocess_image(current_image, enhanced=True)
-            predicted_char, confidence, top5 = predict_character(char_tensor)
+            char_tensor = preprocess_image(current_image, enhanced=True, target_size=DEFAULT_TARGET_SIZE)
+            predicted_char = predict_character(char_tensor)
             
             return jsonify({
                 'success': True,
-                'mode': 'single',
-                'predicted_character': predicted_char,
-                'confidence': confidence,
-                'top5_predictions': top5
+                'mode': 'word',
+                'predicted_text': predicted_char
             })
         
     except Exception as e:
         print(f"Error in recognize: {e}")
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/predict', methods=['POST'])
+def predict_endpoint():
+    """
+    Direct predict endpoint. Accepts an image file (form-data 'image').
+    Returns only the final predicted text.
+    """
+    try:
+        if 'image' not in request.files:
+            return jsonify({'error': 'No image uploaded'}), 400
+        
+        file = request.files['image']
+        if file.filename == '':
+            return jsonify({'error': 'No image selected'}), 400
+        
+        image = Image.open(io.BytesIO(file.read()))
+        tensor = preprocess_image(image, enhanced=True, target_size=DEFAULT_TARGET_SIZE)
+        predicted_char = predict_character(tensor)
+        return jsonify({'success': True, 'predicted_text': predicted_char})
+    except Exception as e:
+        print(f"Error in /predict: {e}")
         return jsonify({'error': str(e)}), 500
 
 @app.route('/download_text', methods=['POST'])

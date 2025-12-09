@@ -155,7 +155,7 @@ def calculate_ottakshara_metrics(preds, labels, class_to_idx):
     }
 
 
-def calculate_class_weights(dataset, class_to_idx):
+def calculate_class_weights(dataset, class_to_idx, boost_factor: float = 2.0):
     """Calculate class weights for imbalanced datasets (especially for ottaksharas)"""
     # Count samples per class
     class_counts = Counter()
@@ -178,7 +178,7 @@ def calculate_class_weights(dataset, class_to_idx):
     bottom_quartile = len(sorted_classes) // 4
     
     for class_idx, _ in sorted_classes[:bottom_quartile]:
-        weights[class_idx] *= 2.0  # Double the weight for underrepresented classes
+        weights[class_idx] *= boost_factor  # Boost underrepresented/ottakshara-heavy classes
     
     return weights
 
@@ -191,13 +191,14 @@ def main():
     p.add_argument("--epochs", type=int, default=50, help="Number of training epochs")
     p.add_argument("--batch_size", type=int, default=64, help="Batch size (increased for better training)")
     p.add_argument("--lr", type=float, default=1e-3, help="Initial learning rate")
-    p.add_argument("--image_size", type=int, default=64)
+    p.add_argument("--image_size", type=int, default=128)
     p.add_argument("--embedding_dim", type=int, default=256)
     p.add_argument("--grayscale", action="store_true")
     p.add_argument("--use_improved_model", action="store_true", default=True, help="Use ImprovedKannadaCNN instead of KannadaCNN")
     p.add_argument("--scheduler", type=str, default="cosine", choices=["cosine", "plateau", "onecycle"])
     p.add_argument("--weight_decay", type=float, default=1e-4)
     p.add_argument("--use_wandb", action="store_true", help="Use Weights & Biases for logging")
+    p.add_argument("--ottakshara_boost", type=float, default=2.5, help="Weight multiplier for rare/ottakshara classes")
     p.add_argument("--val_split", type=float, default=0.15, help="Validation split ratio (if auto-splitting)")
     p.add_argument("--auto_split", action="store_true", default=True, help="Automatically split dataset into train/val")
     p.add_argument("--enhanced_preprocessing", action="store_true", default=True, help="Use enhanced preprocessing (denoising, etc.)")
@@ -302,7 +303,7 @@ def main():
         
         # Only calculate if we have a valid dataset
         if hasattr(base_ds, '__len__') and len(base_ds) > 0:
-            class_weights = calculate_class_weights(base_ds, bundle.class_to_idx)
+            class_weights = calculate_class_weights(base_ds, bundle.class_to_idx, boost_factor=args.ottakshara_boost)
             class_weights = class_weights.to(device)
             print(f"Class weights calculated. Min: {class_weights.min():.3f}, Max: {class_weights.max():.3f}")
         else:
